@@ -59,7 +59,7 @@ template writes (folders named by the database ids: CARS/Honda, DRIVERS/jbutton,
                                     rims in the database, several cars share some (Alloy_Default: Honda, MF1, Super
                                     Aguri): template.json "teams" lists each team's
   WHEELS/SideWalls/*.png, Tred/     tyre sidewalls (per tyre maker: _BS Bridgestone, _M Michelin) and treads
-                                    the tyre maker of a car = its sidewall set, entities.json cars field68
+                                    the tyre maker of a car = its sidewall set, entities.json cars tyre_sidewall_texture
                                     (Models/TextureSwaps/Wheels/SideWalls/<set>); tyremaker starts a custom maker:
                                     <name>_SideWall_Blur0-3.png (a copy of a maker's set to paint; Blur1-3 are the
                                     spinning versions, a missing one uses Blur0), added to the game by build
@@ -137,7 +137,7 @@ HELMET_MODELS = ([('offline.wad', f'Animations/Driver/Helmet/{n}.sg') for n in
                  [('offline.wad', f'Animations/Driver/Classics/{c}/Head.sg') for c in
                   ['Lotus49c', 'Lotus72e', 'AlfaRomeo158', 'CooperClimax', 'HondaRA272', 'RenaultRS01', 'WilliamsFW06',
                    'WilliamsFW18']])
-# tyre makers: a car names its sidewall texture set in entities.json cars field68 (the game adds _Blur0-3.gtf, the
+# tyre makers: a car names its sidewall texture set in entities.json cars tyre_sidewall_texture (the game adds _Blur0-3.gtf, the
 # higher numbers drawn as the wheel spins faster); a custom maker is a set WHEELS/SideWalls/<name>_SideWall_Blur0-3
 # made in the pack (new_tyre_maker), which build adds to the archives. The sidewall normal map has no lettering.
 SIDEWALLS = 'Models/TextureSwaps/Wheels/SideWalls/'
@@ -167,7 +167,7 @@ def figure_files(abbr):
     """Every game file of a driver abbreviation's figures: [wad path]."""
     return ([f'{DRIVER_POSES}{abbr.lower()}.{ext}' for ext in DRIVER_POSE_FILES] +
             [f'Animations/Drivers/{abbr.upper()}_{p}.sg' for p in PODIUM_PARTS])
-# the tyre models every car uses (entities cars field65 / field73): pack path stem, the meshes exported
+# the tyre models every car uses (entities cars wheels_wad / frontend_wheels_model): pack path stem, the meshes exported
 WHEEL_MODELS = [('offline.wad', 'models/wheels/wheels.sg', 'WHEELS/model/Wheels', {'lod0', 'lod1', 'lod2'}),
                 ('stream.wad', 'models/wheels/wheels_fe.sg', 'WHEELS/model/Wheels_Garage', None)]
 # wheel model texture names -> pack PNG stems (the models name the swapped textures by their source files)
@@ -177,8 +177,8 @@ WHEEL_TEXTURE_ALIASES = {'wheels_tyrewall_bs_blur0': 'default_sidewall_bs_blur0'
                          'default_tyretred_dry_n': 'default_tyretred_dry_blur0_n',
                          'wheels_tyretred_dry_n': 'default_tyretred_dry_blur0_n'}
 # steering wheels: STEERING/<team>/ <- (archive, wad path, model file stem). A 2006 driver holds
-# Animations/Driver/Body/<car field14>SteeringWheel.sg (the far / low detail drivers the generic one), a classic one
-# <car field55>SteeringWheel.sg; car field60 names a dash model (+ .sg) hung on the car model's dash / dashboard node.
+# Animations/Driver/Body/<car dynamics_key>SteeringWheel.sg (the far / low detail drivers the generic one), a classic one
+# <car steering_wheel_dir>SteeringWheel.sg; car dash_model names a dash model (+ .sg) hung on the car model's dash / dashboard node.
 # The display mesh's texture Textures/SWDisplay.gtf is replaced in game by the live display (gear, speed, revs, shift
 # lights) drawn each frame from Animations/Driver/LCDDisplaySource.gtf: its UVs place the display, the picture
 # itself is only a layout guide (not editable).
@@ -380,7 +380,7 @@ def wheel_roles(ents, team, files):
     def rel_of(p):
         return 'WHEELS/' + '/'.join(p.replace('\\', '/').split('/')[3:]).rsplit('.', 1)[0] + '.png' if p else None
     out = {}
-    colour, normal = rel_of(car.get('field62')), rel_of(car.get('field63'))
+    colour, normal = rel_of(car.get('rim_colour_texture')), rel_of(car.get('rim_normal_texture'))
     for key, rel in (('rim', colour), ('rim_normal', normal)):
         if rel and rel in files:
             out[key] = rel
@@ -391,7 +391,7 @@ def wheel_roles(ents, team, files):
         bn = colour.replace('_CA.png', '_Blurred_N.png')
         if bn in files:
             out['rim_blurred_normal'] = bn
-    for key, field in (('sidewall', 'field68'), ('tread', 'field67')):
+    for key, field in (('sidewall', 'tyre_sidewall_texture'), ('tread', 'tyre_tread_texture')):
         base = rel_of((car.get(field) or '') + '.x') if car.get(field) else None
         if base:
             stem = base.rsplit('.', 1)[0].lower()
@@ -412,12 +412,12 @@ def tyre_makers(pack):
 
 def tyre_maker_of(car, makers):
     """The maker name of a car's sidewalls (its prefix when no maker has it), None when the car names none."""
-    prefix = (car.get('field68') or '').replace('\\', '/').split('/')[-1]
+    prefix = (car.get('tyre_sidewall_texture') or '').replace('\\', '/').split('/')[-1]
     return next((n for n, p in makers.items() if p.lower() == prefix.lower()), prefix or None)
 
 
 def set_tyre_maker(car, makers, name):
-    car['field68'] = SIDEWALLS + makers[name]
+    car['tyre_sidewall_texture'] = SIDEWALLS + makers[name]
 
 
 def sidewall_files(pack, prefix):
@@ -1156,7 +1156,7 @@ def build_tyre_makers(game, pack, generated, outputs):
     used = {}
     ents = pack / 'DATABASE' / 'entities.json'
     for car in json.loads(ents.read_text(encoding='utf-8')).get('cars', []) if ents.exists() else []:
-        if car.get('field68') and car.get('field65'):     # the classic cars' wheels are part of the car model
+        if car.get('tyre_sidewall_texture') and car.get('wheels_wad'):     # the classic cars' wheels are part of the car model
             used.setdefault(tyre_maker_of(car, makers), []).append(car['id'])
     for name, cars in used.items():
         if name not in makers:

@@ -42,14 +42,18 @@ DRIVER_FIELDS = [('first_name', 'First name'), ('last_name', 'Last name'), ('sho
 DRIVER_STATS = [('birth_date', 'Birth date (dd/mm/yyyy)'), ('birth_place', 'Birth place'), ('height_m', 'Height (m)'),
                 ('debut', 'Debut (year)'), ('first_win', 'First win (year, - none)'), ('titles', 'World titles'),
                 ('races', 'Races'), ('points', 'Career points'), ('best_grid', 'Best grid: 1 (x 9) = 9 poles'),
-                ('best_finish', 'Best finish: 1 (x 8) = 8 wins')]
+                ('best_finish', 'Best finish: 1 (x 8) = 8 wins'), ('has_custom_overalls', 'Custom overalls (0/1)')]
 TEAM_FIELDS = [('name', 'Name'), ('full_name', 'Full name'), ('name_with_engine', 'Name with engine'),
-               ('driver1', 'Driver 1'), ('driver2', 'Driver 2'), ('nationality', 'Nationality'), ('base', 'Base')]
+               ('driver1', 'Driver 1'), ('driver2', 'Driver 2'), ('nationality', 'Nationality'),
+               ('tyre_supplier', 'Tyre supplier'), ('base', 'Base'), ('wins', 'Wins'), ('races', 'Races')]
 # the classic cars' own drivers stay (Extra Drivers tab)
 CLASSIC_FIELDS = [f for f in TEAM_FIELDS if f[0] not in ('driver1', 'driver2')]
-PERF_FIELDS = [('aero', 'drag', 'Drag'), ('aero', 'downforce', 'Downforce'), ('engine', 'engine_w18', 'Engine (w18)'),
-               ('engine', 'max_speed_rad_s', 'Max engine speed (rad/s)'),
-               ('engine', 'failure_rates', 'Failure rates'), ('gearbox', 'ratios', 'Gear ratios')]
+PERF_FIELDS = [('aero', 'drag', 'Drag'), ('aero', 'downforce', 'Downforce'),
+               ('aero', 'grip_multiplier', 'Grip multiplier'), ('aero', 'dry_mass_kg', 'Dry mass (kg)'),
+               ('aero', 'brake_grip_shift_gain', 'Brake grip shift'),
+               ('engine', 'peak_torque_nm', 'Peak torque (Nm)'), ('engine', 'rev_limit_rad_s', 'Rev limit (rad/s)'),
+               ('engine', 'gear_count', 'Gear count'), ('engine', 'failure_rates', 'Failure rates'),
+               ('gearbox', 'ratios', 'Gear ratios')]
 EXTRA_DRIVERS = {'playerdriver': 'Player', 'scdriver': 'Safety car', 'ghostdriver': 'Ghost car'}
 THUMB = 150
 USED_LEGEND = ('Where the game uses each picture: "in game" = the car in races and time trials; "garage" = the car '
@@ -1105,7 +1109,7 @@ class App(tk.Tk):
         lst.bind('<<ListboxSelect>>', lambda e: self.show_team(pane))
         cols = ttk.Frame(d)
         cols.pack(fill='x')
-        pane.form = Form(cols, fields, choices=('driver1', 'driver2', 'nationality'))
+        pane.form = Form(cols, fields, choices=('driver1', 'driver2', 'nationality', 'tyre_supplier'))
         pane.form.pack(side='left', fill='x', expand=True, anchor='n')
         perf = ttk.LabelFrame(cols, text='dynamics.bin values (the AI uses drag, engine and gears only)', padding=6)
         perf.pack(side='left', fill='x', expand=True, anchor='n', padx=(10, 0))
@@ -1438,6 +1442,9 @@ class App(tk.Tk):
                     r['nationality'] = original[r['id']]['nationality']
         for pane in self.team_panes + self.driver_panes:
             pane.form.set_choices('nationality', sorted(c['id'] for c in (self.ents or {}).get('countries', [])))
+        for pane in self.team_panes:
+            pane.form.set_choices('tyre_supplier', ['bridgestone', 'michelin'],
+                                  {'bridgestone': 'Bridgestone', 'michelin': 'Michelin'})
         self.fill_lists()
         self.steer_list.delete(0, 'end')
         names = {t['id']: t.get('name') or t['id'] for t in self.teams}
@@ -1670,7 +1677,7 @@ class App(tk.Tk):
         makers = season_pack.tyre_makers(self.pack)
         car = season_pack.car_of(self.ents or {'cars': []}, t['id'])
         # the classic cars' wheels are part of the car model: no tyre maker to choose
-        maker = season_pack.tyre_maker_of(car, makers) if car and car.get('field65') else None
+        maker = season_pack.tyre_maker_of(car, makers) if car and car.get('wheels_wad') else None
         self.maker_box['values'] = list(makers)
         self.maker_box.configure(state='readonly' if maker else 'disabled')
         self.maker_var.set(maker or '')
