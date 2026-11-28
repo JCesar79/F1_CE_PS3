@@ -32,7 +32,9 @@ geometry/damage blocks:
   section 8  0x10  11 records ("carbon_thick", "ai", "safety", 8 classics) -> car + 0x1018: brakes
                    (max torque Nm, max temp C, cool rate, heat rate [0x117ED0/0x113F90])
   section 9  0xb0  18 records (8 Bridgestone/Michelin compounds, 8 classics, "ai", "safety") -> car + 0x2F0: tyres
-  tail 0     0xE8A420E3  19 records x 964 bytes (0x1A2BA4): per-car collision hull vertices + sub-hull tail bytes
+  tail 0     0xE8A420E3  19 records x 964 bytes (0x1A2BA4 -> 0x19EFDC/0x19EDFC): per-car collision sub-hulls
+                         (chassis 19v, front_wing/rear_wing/nose 8v + AABBs), wing/nose centers, 4 wheel bounds,
+                         and 4 sub-hull hashes
   tail 1     0x8E951C4A  19 records x 144 bytes (0x1A2530): per-car damage AABBs (chassis, front/rear wing, nose)
 
 Which record a car uses (0x10FC74, measured 2026-11-22 with F1CE_CAR_LOG): a car driven by a human uses its team's
@@ -51,6 +53,23 @@ import wad  # noqa: E402
 
 HULL_BLOCK_TAG = 0xE8A420E3
 HULL_RECORD_SIZE = 964
+# Sub-hull layout within each 964-byte collision_hulls record (sub_0019EFDC -> sub_0019EDFC):
+#   +0    u32 key_hash
+#   +4    chassis    : u32 nverts (19) + 19 x vec4f + 32 B unused/uninit AABB slot (preserved verbatim)
+#   +344  front_wing : u32 nverts (8)  +  8 x vec4f + vec4f aabb_min + vec4f aabb_max
+#   +508  rear_wing  : u32 nverts (8)  +  8 x vec4f + vec4f aabb_min + vec4f aabb_max
+#   +672  nose       : u32 nverts (8)  +  8 x vec4f + vec4f aabb_min + vec4f aabb_max
+#   +836  3 x vec4f  : front_wing_center, nose_center, rear_wing_center
+#   +884  4 x vec4f  : wheel_bounds (fl, fr, rr, rl)
+#   +948  4 x u32    : sub_hull_hashes ({car}_chassis, {car}_frontwing, {car}_nose, {car}_rearwing)
+HULL_SUB_SPECS = (
+    ('chassis', 19, False),
+    ('front_wing', 8, True),
+    ('rear_wing', 8, True),
+    ('nose', 8, True),
+)
+HULL_CENTER_NAMES = ('front_wing_center', 'nose_center', 'rear_wing_center')
+HULL_WHEEL_NAMES = ('fl', 'fr', 'rr', 'rl')
 DAMAGE_BLOCK_TAG = 0x8E951C4A
 DAMAGE_RECORD_SIZE = 144
 DAMAGE_BOX_NAMES = ('chassis', 'front_wing', 'rear_wing', 'nose')
@@ -227,15 +246,46 @@ def _parse_tail(tail: bytes):
             for _ in range(count):
                 rec = tail[pos:pos + HULL_RECORD_SIZE]
                 pos += HULL_RECORD_SIZE
-                kh, nverts = struct.unpack_from('>II', rec, 0)
-                if 8 + nverts * 16 > HULL_RECORD_SIZE:
-                    raise ValueError(f'invalid collision hull nverts={nverts} for {key_name(kh)}')
-                verts = [list(struct.unpack_from('>4f', rec, 8 + 16 * vi)) for vi in range(nverts)]
+                (kh,) = struct.unpack_from('>I', rec, 0)
+                off = 4
+                sub_hulls = {}
+                for sname, expected_nv, has_aabb in HULL_SUB_SPECS:
+                    (nv,) = struct.unpack_from('>I', rec, off)
+                    off += 4
+                    if nv != expected_nv or off + nv * 16 + 32 > HULL_RECORD_SIZE:
+                        raise ValueError(
+                            f'invalid {sname} collision hull nverts={nv} (expected {expected_nv}) for {key_name(kh)}'
+                        )
+                    verts = [list(struct.unpack_from('>4f', rec, off + 16 * vi)) for vi in range(nv)]
+                    off += nv * 16
+                    if has_aabb:
+                        aabb_min = list(struct.unpack_from('>4f', rec, off))
+                        aabb_max = list(struct.unpack_from('>4f', rec, off + 16))
+                        sub_hulls[sname] = {'vertices': verts, 'aabb_min': aabb_min, 'aabb_max': aabb_max}
+                    else:
+                        # Chassis trailing 32-byte AABB slot is uninitialized in retail; preserve verbatim.
+                        sub_hulls[sname] = {'vertices': verts, 'aabb_raw': rec[off:off + 32]}
+                    off += 32
+                centers = {
+                    cname: list(struct.unpack_from('>4f', rec, off + 16 * ci))
+                    for ci, cname in enumerate(HULL_CENTER_NAMES)
+                }
+                off += 16 * len(HULL_CENTER_NAMES)
+                wheel_bounds = {
+                    wname: list(struct.unpack_from('>4f', rec, off + 16 * wi))
+                    for wi, wname in enumerate(HULL_WHEEL_NAMES)
+                }
+                off += 16 * len(HULL_WHEEL_NAMES)
+                sub_hull_hashes = list(struct.unpack_from('>4I', rec, off))
+                off += 16
+                if off != HULL_RECORD_SIZE:
+                    raise ValueError(f'collision hull parse size {off} != {HULL_RECORD_SIZE}')
                 collision_hulls.append({
                     'key_hash': kh,
-                    'nverts': nverts,
-                    'vertices': verts,
-                    'extra_raw': rec[8 + nverts * 16:],
+                    'sub_hulls': sub_hulls,
+                    'centers': centers,
+                    'wheel_bounds': wheel_bounds,
+                    'sub_hull_hashes': sub_hull_hashes,
                 })
 
     if pos + 8 <= len(tail) and struct.unpack_from('>I', tail, pos)[0] == DAMAGE_BLOCK_TAG:
@@ -264,11 +314,23 @@ def _build_tail(d) -> bytes:
     if hulls is not None:
         out += struct.pack('>II', HULL_BLOCK_TAG, len(hulls))
         for h in hulls:
-            verts = h['vertices']
-            rec = bytearray(struct.pack('>II', h['key_hash'], len(verts)))
-            for v in verts:
-                rec += struct.pack('>4f', *v)
-            rec += h['extra_raw']
+            rec = bytearray(struct.pack('>I', h['key_hash']))
+            for sname, _, has_aabb in HULL_SUB_SPECS:
+                sh = h['sub_hulls'][sname]
+                verts = sh['vertices']
+                rec += struct.pack('>I', len(verts))
+                for v in verts:
+                    rec += struct.pack('>4f', *v)
+                if has_aabb:
+                    rec += struct.pack('>4f', *sh['aabb_min'])
+                    rec += struct.pack('>4f', *sh['aabb_max'])
+                else:
+                    rec += sh['aabb_raw']
+            for cname in HULL_CENTER_NAMES:
+                rec += struct.pack('>4f', *h['centers'][cname])
+            for wname in HULL_WHEEL_NAMES:
+                rec += struct.pack('>4f', *h['wheel_bounds'][wname])
+            rec += struct.pack('>4I', *h['sub_hull_hashes'])
             if len(rec) != HULL_RECORD_SIZE:
                 raise ValueError(f'collision hull record size {len(rec)} != {HULL_RECORD_SIZE}')
             out += rec
@@ -409,12 +471,26 @@ def export(d):
             for k, rec in sections[sec_idx]['records'].items()
         }
 
-    # Tail Block 0: collision hulls
+    # Tail Block 0: collision hulls (all 4 sub-hulls + AABBs + wing/nose centers + wheel bounds)
     if d.get('collision_hulls') is not None:
-        out['collision_hulls'] = {
-            key_name(h['key_hash']): {'vertices': [[round(c, 6) for c in v] for v in h['vertices']]}
-            for h in d['collision_hulls']
-        }
+        hulls_out = {}
+        for h in d['collision_hulls']:
+            entry = {}
+            for sname, _, has_aabb in HULL_SUB_SPECS:
+                sh = h['sub_hulls'][sname]
+                sobj = {'vertices': [[round(c, 6) for c in v] for v in sh['vertices']]}
+                if has_aabb:
+                    sobj['aabb_min'] = [round(c, 6) for c in sh['aabb_min']]
+                    sobj['aabb_max'] = [round(c, 6) for c in sh['aabb_max']]
+                entry[sname] = sobj
+            for cname in HULL_CENTER_NAMES:
+                entry[cname] = [round(c, 6) for c in h['centers'][cname]]
+            entry['wheel_bounds'] = {
+                wname: [round(c, 6) for c in h['wheel_bounds'][wname]]
+                for wname in HULL_WHEEL_NAMES
+            }
+            hulls_out[key_name(h['key_hash'])] = entry
+        out['collision_hulls'] = hulls_out
 
     # Tail Block 1: damage AABBs
     if d.get('damage_aabbs') is not None:
@@ -491,6 +567,17 @@ def apply(d, js) -> int:
                 changed += _apply_field(rec, w, n, dt, v)
 
     # 4. Tail Block 0: collision_hulls
+    def _update_vec4(dst, src) -> int:
+        if not isinstance(src, list) or len(src) < 4:
+            return 0
+        c = 0
+        for ci in range(4):
+            new_f = float(src[ci])
+            if round(dst[ci], 6) != round(new_f, 6):
+                dst[ci] = new_f
+                c += 1
+        return c
+
     hulls = d.get('collision_hulls')
     hulls_obj = js.get('collision_hulls')
     tail_changed = 0
@@ -498,16 +585,26 @@ def apply(d, js) -> int:
         hull_by_hash = {h['key_hash']: h for h in hulls}
         for kname, hvals in hulls_obj.items():
             target = hull_by_hash.get(name_key(kname))
-            if target is None or not isinstance(hvals, dict) or 'vertices' not in hvals:
+            if target is None or not isinstance(hvals, dict):
                 continue
-            new_verts = hvals['vertices']
-            for vi in range(min(len(target['vertices']), len(new_verts))):
-                for ci in range(4):
-                    old_f = target['vertices'][vi][ci]
-                    new_f = float(new_verts[vi][ci])
-                    if round(old_f, 6) != round(new_f, 6):
-                        target['vertices'][vi][ci] = new_f
-                        tail_changed += 1
+            for sname, _, has_aabb in HULL_SUB_SPECS:
+                sobj = hvals.get(sname)
+                if not isinstance(sobj, dict):
+                    continue
+                tsh = target['sub_hulls'][sname]
+                new_verts = sobj.get('vertices')
+                if isinstance(new_verts, list):
+                    for vi in range(min(len(tsh['vertices']), len(new_verts))):
+                        tail_changed += _update_vec4(tsh['vertices'][vi], new_verts[vi])
+                if has_aabb:
+                    tail_changed += _update_vec4(tsh['aabb_min'], sobj.get('aabb_min'))
+                    tail_changed += _update_vec4(tsh['aabb_max'], sobj.get('aabb_max'))
+            for cname in HULL_CENTER_NAMES:
+                tail_changed += _update_vec4(target['centers'][cname], hvals.get(cname))
+            wobj = hvals.get('wheel_bounds')
+            if isinstance(wobj, dict):
+                for wname in HULL_WHEEL_NAMES:
+                    tail_changed += _update_vec4(target['wheel_bounds'][wname], wobj.get(wname))
 
     # 5. Tail Block 1: damage_aabbs
     damages = d.get('damage_aabbs')

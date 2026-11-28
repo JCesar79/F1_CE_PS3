@@ -41,7 +41,7 @@ TYRE_SUPPLIER_CODES = {v: k for k, v in TYRE_SUPPLIERS.items()}
 
 # Names of known fields, by word index in the record:
 #   str                        -> pool string field (detected in Section.string_fields)
-#   (kind, name[, count])      -> numeric/hash field, where kind in {'i', 'f', 'c', 'd', 't', 'tyre'}
+#   (kind, name[, count])      -> numeric/hash/colour field, where kind in {'i', 'f', 'c', 'd', 't', 'tyre', 'rgba'}
 DRIVER_FIELDS = {
     2: ('c', 'nationality'),    # a countries record id (Spain, Britain...); the record stores its name hash
     3: 'first_name', 4: 'last_name', 5: 'short_name', 6: 'abbreviation', 7: 'display_name', 8: 'abbreviation2',
@@ -75,9 +75,24 @@ TEAM_FIELDS = {
 
 CAR_FIELDS = {
     2: 'era', 3: 'engine', 4: 'chassis', 5: 'folder', 6: 'model_key',
+    # 0 -> Effects/Skids_Treds.gtf (grooved), 1 -> Effects/Skids_Slicks.gtf (slicks) (0x311A78 -> 0x320F6C)
+    7: ('i', 'use_slick_skidmarks'),
+    # 1 -> loads driveshaftrr.anim & driveshaftrl.anim (0x30D974@0x30EAA4 -> L_310630)
+    11: ('i', 'has_driveshaft_anims'),
     14: 'dynamics_key',
     15: ('i', 'use_generic_body_shadow'),   # 1 -> Effects/GroundShadowGenericBody.gtf (0x30F9A0)
-    16: ('f', 'offset_x'), 17: ('f', 'offset_y'), 18: ('f', 'offset_z'),
+    # Front / rear tyre skidmark trail widths in meters (0x3118E8@0x311B60 / 0x311A6C -> foaTrail::SetWidth)
+    16: ('f', 'front_skidmark_width_m'), 17: ('f', 'rear_skidmark_width_m'),
+    # Steering wheel LCD RGBA8888 colour palette (foaSteeringWheelLCDDisplay: 0x2F6E58, 0x2F75DC, 0x2F8CDC)
+    19: ('rgba', 'lcd_primary_colour'),
+    20: ('rgba', 'lcd_secondary_colour'),
+    21: ('rgba', 'lcd_gear_colour'),
+    22: ('rgba', 'lcd_rev_bar_dim_colour'),
+    23: ('rgba', 'lcd_rev_bar_bright_colour'),
+    24: ('rgba', 'lcd_indicator_colours', 8),    # 4 active/dim indicator pairs (0x2F75DC)
+    32: ('rgba', 'lcd_status_colours', 4),       # neutral / bright-green / dark-green / yellow (0x2F6E58)
+    36: ('rgba', 'lcd_bg_colour'),               # LCD background clear colour (0x2F93F8)
+    38: ('rgba', 'lcd_shift_light_colours', 16), # 8 shift-light LEDs x (lit, unlit) (0x2F97A8..0x2F97C8)
     54: 'driver_wad',
     55: 'steering_wheel_dir',               # <steering_wheel_dir>SteeringWheel.sg (0x2ECCD0)
     56: ('i', 'use_long_steer_anim'),       # 1 -> Animations/Driver/Body/SteerLong.anim (0x2EDE1C)
@@ -116,6 +131,8 @@ TRACK_FIELDS = {
     42: ('f', 'rain_probability_1'), 43: ('f', 'rain_probability_2'),
     44: ('f', 'ambient_temp_c'), 45: ('i', 'weather_climate_zone'),
     46: ('f', 'reference_lap_times_s', 7),
+    # Fraction of lap before S/F line where AI hands control to player on flying laps (1.0 - w53; 0x614C7C)
+    53: ('f', 'flying_lap_start_offset'),
     56: 'folder', 57: 'display_name',
     61: ('d', 'pole_2005_driver'), 62: ('d', 'lap_record_driver'),
     63: ('d', 'winner_2005_driver'), 64: ('t', 'winner_2005_team'),
@@ -247,6 +264,23 @@ def _f32_to_u32(f: float) -> int:
     return struct.unpack('>I', struct.pack('>f', float(f)))[0]
 
 
+def _u32_to_rgba(w: int) -> str:
+    return f'#{w:08X}'
+
+
+def _rgba_to_u32(v) -> int:
+    if isinstance(v, int):
+        return v & 0xFFFFFFFF
+    s = str(v).strip()
+    if s.startswith('#'):
+        s = s[1:]
+    elif s.lower().startswith('0x'):
+        s = s[2:]
+    if len(s) != 8:
+        raise ValueError(f'expected 8-hex-digit RGBA8888 colour, got "{v}"')
+    return int(s, 16) & 0xFFFFFFFF
+
+
 def export(sections):
     out = {}
     hash_maps = {
@@ -274,6 +308,9 @@ def export(sections):
                 elif kind == 'tyre':
                     v = r.words[i]
                     row[fname] = TYRE_SUPPLIERS.get(v, v)
+                elif kind == 'rgba':
+                    vals = [_u32_to_rgba(r.words[i + j]) for j in range(cnt)]
+                    row[fname] = vals[0] if cnt == 1 else vals
                 elif kind == 'f':
                     vals = [round(_u32_to_f32(r.words[i + j]), 6) for j in range(cnt)]
                     row[fname] = vals[0] if cnt == 1 else vals
@@ -356,6 +393,13 @@ def apply(sections, edits):
                     if nw != r.words[i]:
                         r.words[i] = nw
                         changed += 1
+                elif kind == 'rgba':
+                    vals = [v] if cnt == 1 else list(v)[:cnt]
+                    for j, rv in enumerate(vals):
+                        nw = _rgba_to_u32(rv)
+                        if nw != r.words[i + j]:
+                            r.words[i + j] = nw
+                            changed += 1
                 elif kind == 'f':
                     vals = [v] if cnt == 1 else list(v)[:cnt]
                     for j, fv in enumerate(vals):
